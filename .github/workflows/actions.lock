@@ -5,7 +5,7 @@ version: 'v0.0.3'
 workflows:
     '.github/workflows/bench.yml':
         - 'actions/checkout@v7.0.1'
-        - 'codspeedhq/action@v5.8.0'
+        - 'codspeedhq/action@v5.8.1'
         - 'moonrepo/setup-rust@v1.3.0'
     '.github/workflows/conventional-commits.yml':
         - 'actions/create-github-app-token@v3.4.0'
@@ -98,9 +98,9 @@ dependencies:
         commit: 'sha1-36300bab3f61b84e19f32b6bd26b7897f3c7e951'
         owner_id: 115962839
         repo_id: 846733598
-    'codspeedhq/action@v5.8.0':
-        ref: 'v5.8.0'
-        commit: 'sha1-b1f28b5eccf7cb5bfe6a2a89cb3053eb67f1150c'
+    'codspeedhq/action@v5.8.1':
+        ref: 'v5.8.1'
+        commit: 'sha1-ca909ca8b60401c041f627a1d9117aa90dce9524'
         owner_id: 116658140
         repo_id: 561699778
         uses:
