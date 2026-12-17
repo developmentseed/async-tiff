@@ -130,24 +130,79 @@ impl Decoder for JPEGDecoder {
 pub struct LercDecoder;
 
 /// Helper to decode and convert to bytes
+///
+/// The LERC mask is applied as libtiff does: invalid pixels become `invalid_value` (NaN for
+/// floats), a blob with one band per sample is interleaved into pixel order, and an 8-bit blob
+/// with one value fewer than `samples_per_pixel` gets its alpha band from the mask.
 #[cfg(feature = "lerc")]
 fn decode_lerc<T: lerc::LercDataType + bytemuck::Pod>(
     buffer: &[u8],
     info: &lerc::BlobInfo,
+    samples_per_pixel: usize,
+    invalid_value: Option<T>,
 ) -> AsyncTiffResult<Vec<u8>> {
-    let (data, _mask) = lerc::decode::<T>(
+    let pixels = info.width as usize * info.height as usize;
+    let depth = info.depth as usize;
+    let bands = info.bands as usize;
+    let masks = info.masks as usize;
+
+    let (data, mask) = lerc::decode::<T>(
         buffer,
         info.width as usize,
         info.height as usize,
-        info.depth as usize,
-        info.bands as usize,
-        info.masks as usize,
+        depth,
+        bands,
+        masks,
     )
     .map_err(|e| AsyncTiffError::General(format!("LERC decode failed: {e}")))?;
 
+    // Without a mask every pixel is valid
+    let mask = mask.filter(|_| masks > 0);
+    if masks > 1 && masks != bands {
+        return Err(AsyncTiffError::General(format!(
+            "Unexpected LERC mask count {masks} for {bands} bands"
+        )));
+    }
+    let is_valid = |band: usize, pixel: usize| {
+        mask.as_ref()
+            .is_none_or(|mask| mask[(band % masks) * pixels + pixel] != 0)
+    };
+
+    // An 8-bit image whose alpha band was stored as the LERC mask; a tile with no transparent
+    // pixels has no mask, so it is fully opaque
+    if bands == 1 && masks <= 1 && samples_per_pixel == depth + 1 && T::LERC_TYPE == 1 {
+        let data: &[u8] = bytemuck::cast_slice(&data);
+        let mut out = Vec::with_capacity(pixels * samples_per_pixel);
+        for (pixel, values) in data.chunks_exact(depth).enumerate() {
+            out.extend_from_slice(values);
+            out.push(if is_valid(0, pixel) { 255 } else { 0 });
+        }
+        return Ok(out);
+    }
+
+    // With one band and nothing to mask, the data is already in pixel order
+    if bands == 1 && (mask.is_none() || invalid_value.is_none()) {
+        return Ok(bytemuck::cast_slice(&data).to_vec());
+    }
+
+    // LERC stores bands one after another; TIFF wants the samples of a pixel together
+    let mut out = Vec::with_capacity(data.len());
+    for pixel in 0..pixels {
+        for band in 0..bands {
+            let start = (band * pixels + pixel) * depth;
+            let values = &data[start..start + depth];
+            match invalid_value {
+                Some(invalid) if !is_valid(band, pixel) => {
+                    out.extend(std::iter::repeat_n(invalid, depth))
+                }
+                _ => out.extend_from_slice(values),
+            }
+        }
+    }
+
     // TODO: in the future we could avoid this copy by allowing the return type of the decoder to
     // be a typed array, not just Vec<u8>
-    Ok(bytemuck::cast_slice(&data).to_vec())
+    Ok(bytemuck::cast_slice(&out).to_vec())
 }
 
 #[cfg(feature = "lerc")]
@@ -157,7 +212,7 @@ impl Decoder for LercDecoder {
         buffer: Bytes,
         _photometric_interpretation: PhotometricInterpretation,
         _jpeg_tables: Option<&[u8]>,
-        _samples_per_pixel: u16,
+        samples_per_pixel: u16,
         _bits_per_sample: u16,
         lerc_parameters: Option<&[u32]>,
     ) -> AsyncTiffResult<Vec<u8>> {
@@ -185,15 +240,17 @@ impl Decoder for LercDecoder {
 
         // LERC data_type mapping (from LERC C API):
         // 0=i8, 1=u8, 2=i16, 3=u16, 4=i32, 5=u32, 6=f32, 7=f64
+        // Invalid float pixels become NaN, as in libtiff; integers keep the decoded value
+        let spp = samples_per_pixel as usize;
         match info.data_type {
-            0 => decode_lerc::<i8>(&lerc_blob, &info),
-            1 => decode_lerc::<u8>(&lerc_blob, &info),
-            2 => decode_lerc::<i16>(&lerc_blob, &info),
-            3 => decode_lerc::<u16>(&lerc_blob, &info),
-            4 => decode_lerc::<i32>(&lerc_blob, &info),
-            5 => decode_lerc::<u32>(&lerc_blob, &info),
-            6 => decode_lerc::<f32>(&lerc_blob, &info),
-            7 => decode_lerc::<f64>(&lerc_blob, &info),
+            0 => decode_lerc::<i8>(&lerc_blob, &info, spp, None),
+            1 => decode_lerc::<u8>(&lerc_blob, &info, spp, None),
+            2 => decode_lerc::<i16>(&lerc_blob, &info, spp, None),
+            3 => decode_lerc::<u16>(&lerc_blob, &info, spp, None),
+            4 => decode_lerc::<i32>(&lerc_blob, &info, spp, None),
+            5 => decode_lerc::<u32>(&lerc_blob, &info, spp, None),
+            6 => decode_lerc::<f32>(&lerc_blob, &info, spp, Some(f32::NAN)),
+            7 => decode_lerc::<f64>(&lerc_blob, &info, spp, Some(f64::NAN)),
             _ => Err(AsyncTiffError::General(format!(
                 "Unsupported LERC data type: {}",
                 info.data_type
@@ -462,5 +519,92 @@ mod tests {
             None,
         );
         assert!(is_invalid_jpeg_tables(&result));
+    }
+
+    #[cfg(feature = "lerc")]
+    fn decode_lerc_tile(blob: Vec<u8>, samples_per_pixel: u16) -> Vec<u8> {
+        LercDecoder
+            .decode_tile(
+                Bytes::from(blob),
+                PhotometricInterpretation::BlackIsZero,
+                None,
+                samples_per_pixel,
+                0,
+                None,
+            )
+            .unwrap()
+    }
+
+    #[cfg(feature = "lerc")]
+    #[test]
+    fn test_lerc_float_mask_is_nan() {
+        // 2x2, one band, the second pixel invalid
+        let data = [1.5f32, 0.0, 3.5, 4.5];
+        let mask = [1, 0, 1, 1];
+        let blob = lerc::encode(&data, Some(&mask), 2, 2, 1, 1, 1, 0.0).unwrap();
+        let decoded = decode_lerc_tile(blob, 1);
+        let values: &[f32] = bytemuck::cast_slice(&decoded);
+        assert_eq!(values[0], 1.5);
+        assert!(values[1].is_nan());
+        assert_eq!(&values[2..], &[3.5, 4.5]);
+    }
+
+    #[cfg(feature = "lerc")]
+    #[test]
+    fn test_lerc_float_mask_covers_every_sample_of_a_pixel() {
+        // 2x1, three samples per pixel in one band, the first pixel invalid
+        let data = [0.0f64, 0.0, 0.0, 4.0, 5.0, 6.0];
+        let mask = [0, 1];
+        let blob = lerc::encode(&data, Some(&mask), 2, 1, 3, 1, 1, 0.0).unwrap();
+        let decoded = decode_lerc_tile(blob, 3);
+        let values: &[f64] = bytemuck::cast_slice(&decoded);
+        assert!(values[..3].iter().all(|v| v.is_nan()));
+        assert_eq!(&values[3..], &[4.0, 5.0, 6.0]);
+    }
+
+    #[cfg(feature = "lerc")]
+    #[test]
+    fn test_lerc_mask_per_band_is_interleaved() {
+        // 2x1, three bands with a mask each, as GDAL writes pixel-interleaved tiles whose bands
+        // have NaN in different places. LERC stores the bands one after another.
+        let data = [1.0f32, 2.0, 10.0, 0.0, 100.0, 200.0];
+        let mask = [1, 1, 1, 0, 1, 1];
+        let blob = lerc::encode(&data, Some(&mask), 2, 1, 1, 3, 3, 0.0).unwrap();
+        let decoded = decode_lerc_tile(blob, 3);
+        let values: &[f32] = bytemuck::cast_slice(&decoded);
+        assert_eq!(&values[..4], &[1.0, 10.0, 100.0, 2.0]);
+        assert!(values[4].is_nan());
+        assert_eq!(values[5], 200.0);
+    }
+
+    #[cfg(feature = "lerc")]
+    #[test]
+    fn test_lerc_integer_mask_keeps_values() {
+        let data = [1u16, 2, 3, 4];
+        let mask = [1, 0, 1, 1];
+        let blob = lerc::encode(&data, Some(&mask), 2, 2, 1, 1, 1, 0.0).unwrap();
+        let decoded = decode_lerc_tile(blob, 1);
+        let values: &[u16] = bytemuck::cast_slice(&decoded);
+        assert_eq!(values.len(), 4);
+        assert_eq!(values[0], 1);
+        assert_eq!(&values[2..], &[3, 4]);
+    }
+
+    #[cfg(feature = "lerc")]
+    #[test]
+    fn test_lerc_mask_is_uint8_alpha() {
+        // An RGBA tile whose alpha band GDAL stored as the LERC mask: three values per pixel
+        let data = [10u8, 20, 30, 40, 50, 60];
+        let mask = [1, 0];
+        let blob = lerc::encode(&data, Some(&mask), 2, 1, 3, 1, 1, 0.0).unwrap();
+        // LERC doesn't store the values of masked pixels; they decode as 0, as in GDAL
+        assert_eq!(decode_lerc_tile(blob, 4), [10, 20, 30, 255, 0, 0, 0, 0]);
+
+        // A tile with no transparent pixels has no mask
+        let blob = lerc::encode(&data, None, 2, 1, 3, 1, 0, 0.0).unwrap();
+        assert_eq!(
+            decode_lerc_tile(blob, 4),
+            [10, 20, 30, 255, 40, 50, 60, 255]
+        );
     }
 }
