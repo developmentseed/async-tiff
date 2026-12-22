@@ -271,9 +271,10 @@ async fn read_tag<F: MetadataFetch>(
     let tag_name = Tag::from_u16_exhaustive(cursor.read_u16().await?);
 
     let tag_type_code = cursor.read_u16().await?;
-    let tag_type = Type::from_u16(tag_type_code).expect(
-        "Unknown tag type {tag_type_code}. TODO: we should skip entries with unknown tag types.",
-    );
+    let tag_type = Type::from_u16(tag_type_code)
+        .ok_or_else(|| AsyncTiffError::General(
+            format!("Unknown tag type {tag_type_code}. TODO: we should skip entries with unknown tag types."),
+        ))?;
     let count = if bigtiff {
         cursor.read_u64().await?
     } else {
@@ -359,8 +360,10 @@ async fn read_tag_value<F: MetadataFetch>(
                 if data.as_ref()[0] == 0 {
                     TagValue::Ascii("".to_string())
                 } else {
-                    panic!("Invalid tag");
-                    // return Err(TiffError::FormatError(TiffFormatError::InvalidTag));
+                    //panic!("Invalid tag");
+                    return Err(AsyncTiffError::from(TiffError::FormatError(
+                        TiffFormatError::InvalidTag,
+                    )));
                 }
             }
             Type::LONG8 => {
@@ -438,8 +441,10 @@ async fn read_tag_value<F: MetadataFetch>(
                     let v = v.trim_matches(char::from(0));
                     return Ok(TagValue::Ascii(v.into()));
                 } else {
-                    panic!("Invalid tag");
-                    // return Err(TiffError::FormatError(TiffFormatError::InvalidTag));
+                    //panic!("Invalid tag");
+                    return Err(AsyncTiffError::from(TiffError::FormatError(
+                        TiffFormatError::InvalidTag,
+                    )));
                 }
             }
             Type::SHORT => {
