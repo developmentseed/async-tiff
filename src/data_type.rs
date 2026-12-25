@@ -78,6 +78,11 @@ impl DataType {
             (SampleFormat::Uint, 16) => Some(DataType::UInt16),
             (SampleFormat::Uint, 32) => Some(DataType::UInt32),
             (SampleFormat::Uint, 64) => Some(DataType::UInt64),
+            // Other bit depths up to 32 are widened to the next larger type when decoding. 24-bit is
+            // left out because its byte order differs between TIFF writers.
+            (SampleFormat::Uint, 2..=7) => Some(DataType::UInt8),
+            (SampleFormat::Uint, 9..=15) => Some(DataType::UInt16),
+            (SampleFormat::Uint, 17..=23 | 25..=31) => Some(DataType::UInt32),
             (SampleFormat::Int, 8) => Some(DataType::Int8),
             (SampleFormat::Int, 16) => Some(DataType::Int16),
             (SampleFormat::Int, 32) => Some(DataType::Int32),
@@ -214,17 +219,39 @@ mod tests {
     }
 
     #[test]
+    fn test_from_tags_widened_bit_depth() {
+        for (bits, expected) in [
+            (2, DataType::UInt8),
+            (7, DataType::UInt8),
+            (9, DataType::UInt16),
+            (15, DataType::UInt16),
+            (17, DataType::UInt32),
+            (31, DataType::UInt32),
+        ] {
+            assert_eq!(
+                DataType::from_tags(&[SampleFormat::Uint], &[bits]),
+                Some(expected),
+                "Uint {bits}-bit should be widened to {expected:?}"
+            );
+        }
+    }
+
+    #[test]
     fn test_from_tags_unsupported_bit_depth() {
-        // Unsupported bit depth
-        assert_eq!(
-            DataType::from_tags(&[SampleFormat::Uint], &[12]),
-            None,
-            "Unsupported bit depth (12) should return None"
-        );
         assert_eq!(
             DataType::from_tags(&[SampleFormat::Uint], &[24]),
             None,
             "Unsupported bit depth (24) should return None"
+        );
+        assert_eq!(
+            DataType::from_tags(&[SampleFormat::Uint], &[33]),
+            None,
+            "Unsupported bit depth (33) should return None"
+        );
+        assert_eq!(
+            DataType::from_tags(&[SampleFormat::Int], &[12]),
+            None,
+            "Signed 12-bit should return None"
         );
     }
 

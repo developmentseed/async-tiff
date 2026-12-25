@@ -33,3 +33,17 @@ gdal = ">=3.11.5,<4"
 libgdal = ">=3.11.5,<4"
 geotiff = ">=1.7.4,<2"
 ```
+
+`uint15_2band_deflate_block16.tif` was created with rasterio (GDAL 3.12):
+
+```python
+import numpy as np
+import rasterio
+
+data = (np.arange(2 * 16 * 32) * 31).reshape(2, 16, 32).astype("uint16")
+with rasterio.open(
+    "uint15_2band_deflate_block16.tif", "w", driver="GTiff", width=32, height=16, count=2,
+    dtype="uint16", nbits=15, tiled=True, blockxsize=16, blockysize=16, compress="deflate",
+) as dst:
+    dst.write(data)
+```
